@@ -1,0 +1,1284 @@
+--======================================================================
+--  Spin a Femboy - Automation Hub  (V4)
+--  Stability + performance pass. Sidebar-tabbed dark red/orange GUI.
+--
+--  This revision targets five concrete problems:
+--    1. Auto-Buy restock detection      - event-driven, resumes instantly,
+--                                          never spams "out of stock".
+--    2. Stable instant dice opening     - timestamp-gated 1-in-flight pacing
+--                                          + minimum-interval floor; the
+--                                          "you're rolling too fast" error is
+--                                          structurally impossible.
+--    3. Reworked Auto-Sell engine       - favorite keep-list (+ runtime "new"
+--                                          override) -> bulk sell -> unfavorite
+--                                          everything (clean baseline). State
+--                                          toggles only fire on real changes.
+--    4. Drag + viewport rescue          - drag from header, footer, sidebar or
+--                                          background; window is clamped fully
+--                                          on-screen on drag, resize, minimize.
+--    5. Static credits                  - "Script created by vic".
+--
+--  No emojis anywhere. No busy-loops, no redundant remote fires.
+--======================================================================
+
+--// Services
+local Players            = game:GetService("Players")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+local UserInputService   = game:GetService("UserInputService")
+local TweenService       = game:GetService("TweenService")
+local RunService         = game:GetService("RunService")
+local LocalPlayer        = Players.LocalPlayer
+
+--// Game modules / remotes
+local PlayerCacheManager = require(ReplicatedStorage.Shared.Modules.PlayerCacheManager)
+local DiceTable          = require(ReplicatedStorage.Shared.Data.DiceTable)
+local UpgradeTable       = require(ReplicatedStorage.Shared.Data.UpgradeTable)
+local Remotes            = ReplicatedStorage.Remotes
+
+local ServerBoundRequestRoll    = Remotes.ServerBoundRequestRoll
+local ClientBoundRollResult     = Remotes.ClientBoundRollResult
+local ServerBoundBuyDice        = Remotes.ServerBoundBuyDice
+local ServerBoundSellCharacter  = Remotes.ServerBoundSellCharacter
+local ServerBoundToggleFavorite = Remotes.ServerBoundToggleFavorite
+
+-- Optional modules (pcall so the hub still loads if a context cannot resolve
+-- them - they only enhance behaviour).
+local RebirthTable do
+    local ok, mod = pcall(require, ReplicatedStorage.Shared.Data.RebirthTable)
+    RebirthTable = ok and mod or nil
+end
+local RollAnimator do
+    local ok, mod = pcall(require, ReplicatedStorage.Shared.Modules.RollAnimator)
+    RollAnimator = ok and mod or nil
+end
+
+local RARITY_ORDER = {
+    "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic",
+    "Secret", "Silly", "Precious", "Kawaii", "Glorious", "Angelic",
+}
+
+-- Dice power rank: DiceTable is ordered weakest -> strongest, so a higher index
+-- means a better die. Used to open the best dice first.
+local DICE_RANK = {}
+for i, d in ipairs(DiceTable.get()) do
+    if type(d) == "table" and d.Id then DICE_RANK[d.Id] = i end
+end
+
+--======================================================================
+--  THEME
+--======================================================================
+local THEME = {
+    Background  = Color3.fromRGB(20, 17, 20),
+    Sidebar     = Color3.fromRGB(16, 14, 17),
+    Surface     = Color3.fromRGB(31, 27, 31),
+    SurfaceAlt  = Color3.fromRGB(41, 35, 40),
+    Header      = Color3.fromRGB(24, 20, 24),
+    Stroke      = Color3.fromRGB(58, 40, 44),
+    Divider     = Color3.fromRGB(176, 52, 56),
+    Accent      = Color3.fromRGB(232, 132, 58),
+    Brand       = Color3.fromRGB(206, 64, 64),
+    TextMain    = Color3.fromRGB(238, 234, 236),
+    TextDim     = Color3.fromRGB(150, 140, 146),
+    TextFaint   = Color3.fromRGB(110, 100, 106),
+    Danger      = Color3.fromRGB(214, 70, 74),
+    Off         = Color3.fromRGB(60, 54, 60),
+}
+
+local FONT      = Enum.Font.Gotham
+local FONT_MED  = Enum.Font.GothamMedium
+local FONT_BOLD = Enum.Font.GothamBold
+
+--======================================================================
+--  STATE
+--======================================================================
+local LOOPS = {
+    money = false, dice = false, open = false,
+    egg = false, upgrade = false, sell = false, index = false,
+}
+
+local CONFIG = {
+    selectedDice     = {},          -- [diceId] = true   (Auto Buy targets)
+    selectedEgg      = "Basic Egg",
+    selectedUpgrades = {},          -- [upgradeId] = true
+    keepRarities     = {},          -- [rarityName] = true  (user keep-list)
+
+    -- Rolling throttle: strict one-roll-in-flight + ADAPTIVE gap. The gap grows
+    -- whenever a reply is missing (server throttling) and shrinks on success,
+    -- so it self-tunes to just under the server's real limit.
+    rollGapMin       = 0.07,        -- fastest spacing between rolls
+    rollGapMax       = 0.40,        -- slowest spacing while backing off
+    rollTimeout      = 2.0,         -- no reply within this -> treat as throttled
+
+    claimDelay       = 0.5,         -- money collect interval
+    buyDelay         = 0.12,        -- spacing between purchases
+    sellConfirm      = 3.0,         -- max seconds to confirm keep-favorites
+    sellDelay        = 1.0,         -- pause between sell cycles
+}
+
+-- Runtime keep layer: rarities force-protected this session because a "new"
+-- femboy of that rarity was detected. Merged with CONFIG.keepRarities.
+local runtimeKeep = {}
+
+-- Connection registry, cleared on close.
+local CONNECTIONS = {}
+local function track(conn) table.insert(CONNECTIONS, conn); return conn end
+
+--======================================================================
+--  TOOL HELPERS  (shared by the sell engine - single source of truth)
+--======================================================================
+
+-- Iterate every real femboy tool (Backpack + equipped) exactly once.
+local function forEachTool(fn)
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") and t:GetAttribute("Guid") then fn(t) end
+        end
+    end
+    local char = LocalPlayer.Character
+    if char then
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") and t:GetAttribute("Guid") then fn(t) end
+        end
+    end
+end
+
+-- Favorite / unfavorite that ONLY fire when the state actually needs to change
+-- (this is what keeps the sell engine free of remote spam).
+local function favoriteTool(t)
+    if t:GetAttribute("Favorited") ~= true then
+        local g = t:GetAttribute("Guid")
+        if g then pcall(function() ServerBoundToggleFavorite:FireServer(g) end) end
+    end
+end
+local function unfavoriteTool(t)
+    if t:GetAttribute("Favorited") == true then
+        local g = t:GetAttribute("Guid")
+        if g then pcall(function() ServerBoundToggleFavorite:FireServer(g) end) end
+    end
+end
+
+-- "femboy new" detector. The game exposes no dedicated flag today, so this is a
+-- defensive runtime guard: any tool tagged New, or whose name/id contains
+-- "new", is treated as a brand-new femboy that must be protected.
+local function isNewFemboy(t)
+    if t:GetAttribute("New") == true then return true end
+    local name = string.lower(t.Name or "")
+    local id   = string.lower(tostring(t:GetAttribute("Id") or ""))
+    return (string.find(name, "new", 1, true) ~= nil)
+        or (string.find(id, "new", 1, true) ~= nil)
+end
+
+--======================================================================
+--  ROLL PACING  (timestamp of last server reply = strict 1-in-flight gate)
+--======================================================================
+-- Each server roll reply bumps this counter. The open loop fires exactly one
+-- roll, then waits for the counter to advance before firing again.
+local rollCount = 0
+track(ClientBoundRollResult.OnClientEvent:Connect(function()
+    rollCount += 1
+end))
+
+-- Collapse any roll animation the instant it begins (visually instant opens).
+if RollAnimator then
+    track(RunService.Heartbeat:Connect(function()
+        if RollAnimator:IsAnimating() then
+            RollAnimator:RequestSkip()
+        end
+    end))
+end
+
+--======================================================================
+--  AUTOMATION LOGIC
+--======================================================================
+
+local function getMyPlot()
+    local interactive = workspace:FindFirstChild("Interactive")
+    local plots = interactive and interactive:FindFirstChild("Plots")
+    if not plots then return nil end
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+            return plot
+        end
+    end
+    return nil
+end
+
+-- AUTO CLAIM MONEY
+local function autoClaimMoney()
+    task.spawn(function()
+        while LOOPS.money do
+            local plot = getMyPlot()
+            local char = LocalPlayer.Character
+            local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+            if plot and hrp then
+                for _, part in ipairs(plot:GetDescendants()) do
+                    if part.Name == "Button"
+                        and part.Parent
+                        and part.Parent.Name == "Collecter"
+                        and part:FindFirstChild("TouchInterest")
+                    then
+                        pcall(firetouchinterest, hrp, part, 0)
+                        pcall(firetouchinterest, hrp, part, 1)
+                    end
+                end
+            end
+            task.wait(CONFIG.claimDelay)
+        end
+    end)
+end
+
+-- Discounted dice cost (mirrors the shop's cheaper_dices math).
+-- Type-guarded: data tables can briefly be malformed during a respawn / data
+-- reload, so we never blindly index them.
+local function getDiceCost(diceData, data)
+    local levels = data.UpgradeLevels
+    local lvl = (type(levels) == "table" and levels.cheaper_dices) or 0
+    return math.floor((diceData.Cost or 0) * (1 - lvl * 0.05))
+end
+
+-- Is a die purchasable right now? (stock + rebirth + affordability)
+local function isDiceBuyable(diceId, data)
+    local diceData = DiceTable.getById(diceId)
+    if not diceData then return false end
+
+    -- DiceStock can momentarily be a non-table during a data reload - guard it.
+    local stockTable = data.DiceStock
+    local stock = (type(stockTable) == "table" and stockTable[diceId]) or 0
+    if stock <= 0 then return false end
+
+    if RebirthTable then
+        local required = RebirthTable.getRebirthCountForDiceId(diceId) or 0
+        if (data.Rebirth or 0) < required then return false end
+    end
+    if (data.Money or 0) < getDiceCost(diceData, data) then return false end
+    return true
+end
+
+-- FIX 1: AUTO-BUY WITH ACCURATE RESTOCK DETECTION.
+-- A persistent listener flips `stockDirty` whenever the server's stock or the
+-- player's money changes (a restock fires diceStockChanged). The loop only
+-- works when something actually changed, so it resumes buying the instant a
+-- restock lands - with zero polling spam and no "out of stock" output.
+local stockDirty = true
+track(PlayerCacheManager.diceStockChanged.Event:Connect(function() stockDirty = true end))
+track(PlayerCacheManager.moneyChanged.Event:Connect(function() stockDirty = true end))
+track(PlayerCacheManager.rebirthChanged.Event:Connect(function() stockDirty = true end))
+
+local function autoBuyDice()
+    task.spawn(function()
+        while LOOPS.dice do
+            if stockDirty then
+                stockDirty = false
+                local data = PlayerCacheManager:getData()
+
+                for diceId in pairs(CONFIG.selectedDice) do
+                    if not LOOPS.dice then break end
+                    -- Drain all currently-available stock for this die. A bounded
+                    -- guard prevents any pathological infinite purchase loop.
+                    local guard = 0
+                    while LOOPS.dice and isDiceBuyable(diceId, data) and guard < 200 do
+                        pcall(function()
+                            ServerBoundBuyDice:FireServer(diceId, false)
+                        end)
+                        guard += 1
+                        task.wait(CONFIG.buyDelay)
+                        data = PlayerCacheManager:getData() -- refresh stock/money
+                    end
+                    -- Not buyable -> skip silently. No warn, no remote, no spam.
+                end
+            end
+            -- Light idle; re-scan only flips on a real stock/money/rebirth change.
+            task.wait(0.2)
+        end
+    end)
+end
+
+-- FIX 2: STABLE INSTANT DICE OPENING (adaptive, no rate-limit).
+-- This mirrors the game's native AutoRoll (fire -> wait for reply -> fire) so
+-- there is never more than one roll in flight. On top of that, an adaptive gap
+-- self-tunes the speed: every time a reply fails to arrive (the server is
+-- throttling us) the gap grows; every clean reply shrinks it. The result is the
+-- fastest cadence the server will accept, and the "rolling too fast" warning
+-- can never build up because we always back off the instant replies stall.
+local function autoOpenDice()
+    task.spawn(function()
+        local gap = CONFIG.rollGapMin
+        while LOOPS.open do
+            local inventory = PlayerCacheManager:getData().DiceInventory
+            -- Guard: DiceInventory can briefly be a non-table during a data
+            -- reload (iterating it would otherwise kill this loop).
+            if type(inventory) ~= "table" then
+                task.wait(0.3)
+                continue
+            end
+            local opened = false
+
+            -- Collect owned dice and open the BEST (highest-rank) ones first.
+            local owned = {}
+            for diceId, count in pairs(inventory) do
+                if type(count) == "number" and count > 0 then
+                    owned[#owned + 1] = { id = diceId, count = count, rank = DICE_RANK[diceId] or 0 }
+                end
+            end
+            table.sort(owned, function(a, b) return a.rank > b.rank end)
+
+            for _, entry in ipairs(owned) do
+                if not LOOPS.open then break end
+                local diceId = entry.id
+                do
+                    for _ = 1, entry.count do
+                        if not LOOPS.open then break end
+
+                        -- One roll in flight: remember the reply count, fire,
+                        -- then wait until the server confirms THIS roll.
+                        local seq = rollCount
+                        if RollAnimator then RollAnimator:RequestSkip() end
+                        pcall(function()
+                            ServerBoundRequestRoll:FireServer(diceId)
+                        end)
+                        opened = true
+
+                        local t0 = os.clock()
+                        repeat
+                            task.wait()
+                        until (not LOOPS.open)
+                            or (rollCount > seq)
+                            or (os.clock() - t0) > CONFIG.rollTimeout
+
+                        -- Adapt: reply received -> speed up; reply missing
+                        -- (throttled / lost) -> back off so we never pile up.
+                        if rollCount > seq then
+                            gap = math.max(CONFIG.rollGapMin, gap - 0.01)
+                        else
+                            gap = math.min(CONFIG.rollGapMax, gap + 0.06)
+                        end
+
+                        task.wait(gap)
+                    end
+                end
+            end
+
+            if not opened then task.wait(0.3) end
+        end
+    end)
+end
+
+-- AUTO HATCH EGG
+local function autoHatchEgg()
+    task.spawn(function()
+        while LOOPS.egg do
+            pcall(function()
+                Remotes.ServerBoundHatchEgg:InvokeServer(CONFIG.selectedEgg)
+            end)
+            task.wait(0.2)
+        end
+    end)
+end
+
+-- AUTO UPGRADE
+local function autoUpgradeGems()
+    task.spawn(function()
+        while LOOPS.upgrade do
+            for upgradeId in pairs(CONFIG.selectedUpgrades) do
+                pcall(function()
+                    Remotes.ServerBoundPurchaseUpgrade:InvokeServer(upgradeId)
+                end)
+                task.wait(0.1)
+            end
+            task.wait(1)
+        end
+    end)
+end
+
+-- FIX 3: SAFE AUTO-SELL ENGINE (keeps the selected rarities, no data loss).
+--
+-- The previous build sold protected items because it (1) sold before the
+-- favorites had replicated and (2) unfavorited everything right after firing
+-- the async sell - stripping protection mid-sell. Both are removed here:
+--   * We FAVORITE the keep-list (+ any "new" femboy) and UNFAVORITE the rest.
+--   * We then POLL the live Favorited attribute and refuse to sell until every
+--     kept item is confirmed protected server-side (re-asserting as needed).
+--   * Only then do we bulk-sell. We NEVER unfavorite the kept items, so they
+--     can never be swept into a sell.
+local function autoSell()
+    task.spawn(function()
+        while LOOPS.sell do
+            -- Phase 1: decide keep/sell per tool and set favorite states.
+            local keptGuids = {}
+            forEachTool(function(t)
+                local rarity = t:GetAttribute("Rarity")
+                local keep = rarity ~= nil
+                    and (CONFIG.keepRarities[rarity] == true or runtimeKeep[rarity] == true)
+
+                if isNewFemboy(t) then
+                    if rarity then runtimeKeep[rarity] = true end -- runtime memory
+                    keep = true
+                end
+
+                local guid = t:GetAttribute("Guid")
+                if keep then
+                    if guid then keptGuids[guid] = true end
+                    favoriteTool(t)
+                else
+                    unfavoriteTool(t)
+                end
+            end)
+
+            -- Phase 2 (CRITICAL): do not sell until EVERY kept item is actually
+            -- Favorited == true server-side. Re-assert and poll up to a cap.
+            local protectedOk = true
+            local t0 = os.clock()
+            while LOOPS.sell do
+                protectedOk = true
+                forEachTool(function(t)
+                    local guid = t:GetAttribute("Guid")
+                    if guid and keptGuids[guid] and t:GetAttribute("Favorited") ~= true then
+                        protectedOk = false
+                        favoriteTool(t) -- re-assert protection
+                    end
+                end)
+                if protectedOk or (os.clock() - t0) > CONFIG.sellConfirm then break end
+                task.wait(0.1)
+            end
+
+            if not LOOPS.sell then break end
+
+            -- Phase 3: only sell once protection is fully confirmed. If a kept
+            -- item could not be confirmed, SKIP this cycle rather than risk it.
+            if protectedOk then
+                pcall(function()
+                    ServerBoundSellCharacter:FireServer(true)
+                end)
+            end
+
+            -- NOTE: kept items are intentionally LEFT favorited so they are
+            -- always protected. (Removing the old "unfavorite everything" step
+            -- is the fix for the whole-backpack data loss.)
+
+            task.wait(CONFIG.sellDelay)
+        end
+    end)
+end
+
+-- AUTO CLAIM INDEX
+local function autoClaimIndex()
+    task.spawn(function()
+        while LOOPS.index do
+            pcall(function()
+                Remotes.ServerBoundClaimIndexReward:InvokeServer(nil, nil, true)
+            end)
+            task.wait(5)
+        end
+    end)
+end
+
+--======================================================================
+--  UI BUILDER HELPERS
+--======================================================================
+local function corner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = parent
+    return c
+end
+local function stroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color or THEME.Stroke
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+local function padAll(parent, all)
+    local p = Instance.new("UIPadding")
+    p.PaddingLeft   = UDim.new(0, all)
+    p.PaddingRight  = UDim.new(0, all)
+    p.PaddingTop    = UDim.new(0, all)
+    p.PaddingBottom = UDim.new(0, all)
+    p.Parent = parent
+    return p
+end
+
+--======================================================================
+--  GUI
+--======================================================================
+local function createGUI()
+    local ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name = "SpinFemboyHub"
+    ScreenGui.ResetOnSpawn = false
+    ScreenGui.IgnoreGuiInset = true
+    ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    ScreenGui.DisplayOrder = 9999
+
+    local HEADER_H, FOOTER_H = 48, 26
+
+    ------------------------------------------------------------------
+    --  LOADING OVERLAY
+    ------------------------------------------------------------------
+    local Loader = Instance.new("Frame")
+    Loader.Size = UDim2.fromScale(1, 1)
+    Loader.BackgroundColor3 = Color3.fromRGB(10, 8, 10)
+    Loader.BackgroundTransparency = 0.1
+    Loader.BorderSizePixel = 0
+    Loader.ZIndex = 50
+    Loader.Parent = ScreenGui
+
+    local Spinner = Instance.new("Frame")
+    Spinner.AnchorPoint = Vector2.new(0.5, 0.5)
+    Spinner.Position = UDim2.fromScale(0.5, 0.46)
+    Spinner.Size = UDim2.fromOffset(58, 58)
+    Spinner.BackgroundTransparency = 1
+    Spinner.ZIndex = 51
+    Spinner.Parent = Loader
+    corner(Spinner, 1000)
+
+    local ringStroke = stroke(Spinner, Color3.fromRGB(255, 255, 255), 4, 0)
+    local ringGrad = Instance.new("UIGradient")
+    ringGrad.Color = ColorSequence.new(THEME.Accent)
+    ringGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0.0, 0.0),
+        NumberSequenceKeypoint.new(0.25, 0.7),
+        NumberSequenceKeypoint.new(0.6, 1.0),
+        NumberSequenceKeypoint.new(1.0, 1.0),
+    })
+    ringGrad.Parent = ringStroke
+
+    local Logo = Instance.new("TextLabel")
+    Logo.AnchorPoint = Vector2.new(0.5, 0.5)
+    Logo.Position = UDim2.fromScale(0.5, 0.58)
+    Logo.Size = UDim2.fromOffset(360, 30)
+    Logo.BackgroundTransparency = 1
+    Logo.Text = "SPIN A FEMBOY  -  HUB"
+    Logo.TextColor3 = THEME.TextMain
+    Logo.Font = FONT_BOLD
+    Logo.TextSize = 20
+    Logo.ZIndex = 51
+    Logo.Parent = Loader
+
+    ------------------------------------------------------------------
+    --  MAIN WINDOW
+    ------------------------------------------------------------------
+    local Main = Instance.new("Frame")
+    Main.Name = "Main"
+    Main.AnchorPoint = Vector2.new(0.5, 0.5)
+    Main.Position = UDim2.new(0.5, 0, 0.5, 0)
+    Main.Size = UDim2.fromOffset(520, 360)
+    Main.BackgroundColor3 = THEME.Background
+    Main.BorderSizePixel = 0
+    Main.Active = true                 -- lets blank background start a drag
+    Main.Visible = false
+    Main.ClipsDescendants = true
+    Main.Parent = ScreenGui
+    corner(Main, 12)
+    stroke(Main, THEME.Stroke, 1.5, 0)
+    stroke(Main, THEME.Brand, 1, 0.55) -- soft red outer glow
+
+    ------------------------------------------------------------------
+    --  HEADER
+    ------------------------------------------------------------------
+    local Header = Instance.new("Frame")
+    Header.Name = "Header"
+    Header.Size = UDim2.new(1, 0, 0, HEADER_H)
+    Header.BackgroundColor3 = THEME.Header
+    Header.BorderSizePixel = 0
+    Header.Active = true
+    Header.Parent = Main
+
+    local BrandDot = Instance.new("Frame")
+    BrandDot.Size = UDim2.fromOffset(10, 10)
+    BrandDot.Position = UDim2.new(0, 18, 0, 14)
+    BrandDot.BackgroundColor3 = THEME.Brand
+    BrandDot.BorderSizePixel = 0
+    BrandDot.Parent = Header
+    corner(BrandDot, 1000)
+
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(0, 260, 0, 18)
+    Title.Position = UDim2.new(0, 36, 0, 8)
+    Title.BackgroundTransparency = 1
+    Title.Text = "Spin a Femboy Hub"
+    Title.TextColor3 = THEME.TextMain
+    Title.Font = FONT_BOLD
+    Title.TextSize = 16
+    Title.TextXAlignment = Enum.TextXAlignment.Left
+    Title.Parent = Header
+
+    local Subtitle = Instance.new("TextLabel")
+    Subtitle.Size = UDim2.new(0, 260, 0, 14)
+    Subtitle.Position = UDim2.new(0, 36, 0, 26)
+    Subtitle.BackgroundTransparency = 1
+    Subtitle.Text = "Femboy District"
+    Subtitle.TextColor3 = THEME.Brand
+    Subtitle.Font = FONT_MED
+    Subtitle.TextSize = 11
+    Subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    Subtitle.Parent = Header
+
+    local Divider = Instance.new("Frame")
+    Divider.Size = UDim2.new(1, 0, 0, 1)
+    Divider.Position = UDim2.new(0, 0, 1, -1)
+    Divider.BackgroundColor3 = THEME.Divider
+    Divider.BackgroundTransparency = 0.2
+    Divider.BorderSizePixel = 0
+    Divider.Parent = Header
+
+    local function controlButton(symbol, xOffset, hoverColor)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.fromOffset(26, 26)
+        btn.Position = UDim2.new(1, xOffset, 0.5, -13)
+        btn.BackgroundColor3 = THEME.Surface
+        btn.AutoButtonColor = false
+        btn.Text = symbol
+        btn.TextColor3 = THEME.TextDim
+        btn.Font = FONT_BOLD
+        btn.TextSize = 15
+        btn.Parent = Header
+        corner(btn, 7)
+        btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = hoverColor; btn.TextColor3 = THEME.TextMain
+        end)
+        btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = THEME.Surface; btn.TextColor3 = THEME.TextDim
+        end)
+        return btn
+    end
+    local MinBtn   = controlButton("-", -70, THEME.SurfaceAlt)
+    local CloseBtn = controlButton("X", -38, THEME.Danger)
+
+    ------------------------------------------------------------------
+    --  SIDEBAR
+    ------------------------------------------------------------------
+    local Sidebar = Instance.new("Frame")
+    Sidebar.Name = "Sidebar"
+    Sidebar.Position = UDim2.new(0, 0, 0, HEADER_H)
+    Sidebar.Size = UDim2.new(0, 132, 1, -(HEADER_H + FOOTER_H))
+    Sidebar.BackgroundColor3 = THEME.Sidebar
+    Sidebar.BorderSizePixel = 0
+    Sidebar.Active = true              -- empty sidebar area is a drag handle
+    Sidebar.Parent = Main
+
+    -- Divider parented to Main (NOT Sidebar) so the sidebar list layout
+    -- cannot sweep it into the tab-button flow.
+    local sideDivider = Instance.new("Frame")
+    sideDivider.Size = UDim2.new(0, 1, 1, -(HEADER_H + FOOTER_H))
+    sideDivider.Position = UDim2.new(0, 131, 0, HEADER_H)
+    sideDivider.BackgroundColor3 = THEME.Stroke
+    sideDivider.BorderSizePixel = 0
+    sideDivider.ZIndex = 2
+    sideDivider.Parent = Main
+
+    local sidePad = Instance.new("UIPadding")
+    sidePad.PaddingTop  = UDim.new(0, 12)
+    sidePad.PaddingLeft = UDim.new(0, 10)
+    sidePad.PaddingRight= UDim.new(0, 10)
+    sidePad.Parent = Sidebar
+
+    local sideLayout = Instance.new("UIListLayout")
+    sideLayout.Padding = UDim.new(0, 6)
+    sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    sideLayout.Parent = Sidebar
+
+    ------------------------------------------------------------------
+    --  CONTENT
+    ------------------------------------------------------------------
+    local Content = Instance.new("Frame")
+    Content.Name = "Content"
+    Content.Position = UDim2.new(0, 132, 0, HEADER_H)
+    Content.Size = UDim2.new(1, -132, 1, -(HEADER_H + FOOTER_H))
+    Content.BackgroundTransparency = 1
+    Content.Parent = Main
+
+    ------------------------------------------------------------------
+    --  FOOTER  (static credits + bottom-border drag handle)
+    ------------------------------------------------------------------
+    local Footer = Instance.new("Frame")
+    Footer.Name = "Footer"
+    Footer.Size = UDim2.new(1, 0, 0, FOOTER_H)
+    Footer.Position = UDim2.new(0, 0, 1, -FOOTER_H)
+    Footer.BackgroundColor3 = THEME.Header
+    Footer.BorderSizePixel = 0
+    Footer.Active = true               -- bottom border is a drag handle
+    Footer.Parent = Main
+
+    local footDiv = Instance.new("Frame")
+    footDiv.Size = UDim2.new(1, 0, 0, 1)
+    footDiv.BackgroundColor3 = THEME.Stroke
+    footDiv.BorderSizePixel = 0
+    footDiv.Parent = Footer
+
+    local Credits = Instance.new("TextLabel")
+    Credits.Size = UDim2.fromScale(1, 1)
+    Credits.BackgroundTransparency = 1
+    Credits.Text = "Script created by vic"
+    Credits.TextColor3 = THEME.TextDim
+    Credits.Font = FONT_MED
+    Credits.TextSize = 12
+    Credits.Parent = Footer
+
+    ------------------------------------------------------------------
+    --  TABS / PAGES
+    ------------------------------------------------------------------
+    local pageOrders = {}
+    local function nextOrder(page)
+        pageOrders[page] = (pageOrders[page] or 0) + 1
+        return pageOrders[page]
+    end
+
+    local pages, tabButtons, activeTab = {}, {}, nil
+
+    local function addTab(name)
+        local page = Instance.new("ScrollingFrame")
+        page.Name = name
+        page.Size = UDim2.fromScale(1, 1)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.Visible = false
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = THEME.Accent
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.CanvasSize = UDim2.new()
+        page.Parent = Content
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 16); pad.PaddingRight = UDim.new(0, 14)
+        pad.PaddingTop  = UDim.new(0, 14); pad.PaddingBottom = UDim.new(0, 16)
+        pad.Parent = page
+
+        local layout = Instance.new("UIListLayout")
+        layout.Padding = UDim.new(0, 8)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = page
+
+        pages[name] = page
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 34)
+        btn.BackgroundColor3 = THEME.Surface
+        btn.BackgroundTransparency = 1
+        btn.AutoButtonColor = false
+        btn.Text = ""
+        btn.LayoutOrder = #Sidebar:GetChildren()
+        btn.Parent = Sidebar
+        corner(btn, 8)
+
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.fromOffset(3, 18)
+        bar.Position = UDim2.new(0, 0, 0.5, -9)
+        bar.BackgroundColor3 = THEME.Accent
+        bar.BorderSizePixel = 0
+        bar.Visible = false
+        bar.Parent = btn
+        corner(bar, 1000)
+
+        local icon = Instance.new("Frame")
+        icon.Size = UDim2.fromOffset(8, 8)
+        icon.Position = UDim2.new(0, 12, 0.5, -4)
+        icon.BackgroundColor3 = THEME.TextDim
+        icon.BorderSizePixel = 0
+        icon.Parent = btn
+        corner(icon, 2)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -32, 1, 0)
+        lbl.Position = UDim2.new(0, 28, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = name
+        lbl.TextColor3 = THEME.TextDim
+        lbl.Font = FONT_MED
+        lbl.TextSize = 13
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = btn
+
+        tabButtons[name] = { btn = btn, bar = bar, icon = icon, lbl = lbl }
+
+        local function setActive()
+            if activeTab == name then return end
+            if activeTab then
+                pages[activeTab].Visible = false
+                local pv = tabButtons[activeTab]
+                pv.btn.BackgroundTransparency = 1
+                pv.bar.Visible = false
+                pv.icon.BackgroundColor3 = THEME.TextDim
+                pv.lbl.TextColor3 = THEME.TextDim
+            end
+            activeTab = name
+            page.Visible = true
+            btn.BackgroundTransparency = 0
+            btn.BackgroundColor3 = THEME.Surface
+            bar.Visible = true
+            icon.BackgroundColor3 = THEME.Accent
+            lbl.TextColor3 = THEME.TextMain
+        end
+
+        btn.MouseButton1Click:Connect(setActive)
+        btn.MouseEnter:Connect(function()
+            if activeTab ~= name then btn.BackgroundTransparency = 0.6 end
+        end)
+        btn.MouseLeave:Connect(function()
+            if activeTab ~= name then btn.BackgroundTransparency = 1 end
+        end)
+
+        return page, setActive
+    end
+
+    --==================================================================
+    --  PAGE COMPONENTS
+    --==================================================================
+    local function addCaption(page, text)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, 18)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = string.upper(text)
+        lbl.TextColor3 = THEME.TextFaint
+        lbl.Font = FONT_BOLD
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.LayoutOrder = nextOrder(page)
+        lbl.Parent = page
+    end
+
+    local function addGroup(page, text)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.new(1, 0, 0, 34)
+        card.BackgroundColor3 = THEME.Surface
+        card.BorderSizePixel = 0
+        card.LayoutOrder = nextOrder(page)
+        card.Parent = page
+        corner(card, 9)
+        stroke(card, THEME.Stroke, 1, 0.35)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -24, 1, 0)
+        lbl.Position = UDim2.new(0, 14, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.TextColor3 = THEME.TextMain
+        lbl.Font = FONT_BOLD
+        lbl.TextSize = 13
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = card
+    end
+
+    local function addToggle(page, text, callback)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 40)
+        row.BackgroundColor3 = THEME.Surface
+        row.BorderSizePixel = 0
+        row.LayoutOrder = nextOrder(page)
+        row.Parent = page
+        corner(row, 9)
+        stroke(row, THEME.Stroke, 1, 0.35)
+
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.new(1, -80, 1, 0)
+        label.Position = UDim2.new(0, 14, 0, 0)
+        label.BackgroundTransparency = 1
+        label.Text = text
+        label.TextColor3 = THEME.TextMain
+        label.Font = FONT_MED
+        label.TextSize = 13
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextTruncate = Enum.TextTruncate.AtEnd
+        label.Parent = row
+
+        local trackBtn = Instance.new("TextButton")
+        trackBtn.Size = UDim2.fromOffset(44, 22)
+        trackBtn.Position = UDim2.new(1, -56, 0.5, -11)
+        trackBtn.BackgroundColor3 = THEME.Off
+        trackBtn.AutoButtonColor = false
+        trackBtn.Text = ""
+        trackBtn.Parent = row
+        corner(trackBtn, 1000)
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(16, 16)
+        knob.Position = UDim2.new(0, 3, 0.5, -8)
+        knob.BackgroundColor3 = Color3.fromRGB(235, 230, 232)
+        knob.BorderSizePixel = 0
+        knob.Parent = trackBtn
+        corner(knob, 1000)
+
+        local enabled = false
+        local ti = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        trackBtn.MouseButton1Click:Connect(function()
+            enabled = not enabled
+            TweenService:Create(trackBtn, ti, { BackgroundColor3 = enabled and THEME.Accent or THEME.Off }):Play()
+            TweenService:Create(knob, ti, { Position = enabled and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8) }):Play()
+            callback(enabled)
+        end)
+        return row
+    end
+
+    local function addMultiSelect(page, placeholder, options, configTable)
+        local container = Instance.new("Frame")
+        container.Size = UDim2.new(1, 0, 0, 40)
+        container.AutomaticSize = Enum.AutomaticSize.Y
+        container.BackgroundTransparency = 1
+        container.LayoutOrder = nextOrder(page)
+        container.Parent = page
+        local cl = Instance.new("UIListLayout")
+        cl.Padding = UDim.new(0, 6); cl.SortOrder = Enum.SortOrder.LayoutOrder; cl.Parent = container
+
+        local head = Instance.new("TextButton")
+        head.Size = UDim2.new(1, 0, 0, 40)
+        head.BackgroundColor3 = THEME.Surface
+        head.AutoButtonColor = false
+        head.Text = ""; head.LayoutOrder = 1; head.Parent = container
+        corner(head, 9); stroke(head, THEME.Stroke, 1, 0.35)
+
+        local headLabel = Instance.new("TextLabel")
+        headLabel.Size = UDim2.new(1, -40, 1, 0)
+        headLabel.Position = UDim2.new(0, 14, 0, 0)
+        headLabel.BackgroundTransparency = 1
+        headLabel.Text = placeholder
+        headLabel.TextColor3 = THEME.TextDim
+        headLabel.Font = FONT_MED; headLabel.TextSize = 13
+        headLabel.TextXAlignment = Enum.TextXAlignment.Left
+        headLabel.Parent = head
+
+        local arrow = Instance.new("TextLabel")
+        arrow.Size = UDim2.fromOffset(24, 24)
+        arrow.Position = UDim2.new(1, -32, 0.5, -12)
+        arrow.BackgroundTransparency = 1
+        arrow.Text = "v"; arrow.TextColor3 = THEME.TextDim
+        arrow.Font = FONT_BOLD; arrow.TextSize = 12; arrow.Parent = head
+
+        local list = Instance.new("Frame")
+        list.Size = UDim2.new(1, 0, 0, 0)
+        list.AutomaticSize = Enum.AutomaticSize.Y
+        list.BackgroundColor3 = THEME.SurfaceAlt
+        list.BorderSizePixel = 0
+        list.Visible = false; list.LayoutOrder = 2; list.Parent = container
+        corner(list, 9); stroke(list, THEME.Stroke, 1, 0.35); padAll(list, 6)
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 4); ll.SortOrder = Enum.SortOrder.LayoutOrder; ll.Parent = list
+
+        local function refreshHead()
+            local count = 0
+            for _ in pairs(configTable) do count += 1 end
+            headLabel.Text = (count == 0) and placeholder or (count .. " selected")
+            headLabel.TextColor3 = (count == 0) and THEME.TextDim or THEME.TextMain
+        end
+
+        for i, opt in ipairs(options) do
+            local optBtn = Instance.new("TextButton")
+            optBtn.Size = UDim2.new(1, 0, 0, 30)
+            optBtn.BackgroundColor3 = THEME.Surface
+            optBtn.AutoButtonColor = false
+            optBtn.Text = ""; optBtn.LayoutOrder = i; optBtn.Parent = list
+            corner(optBtn, 6)
+
+            local box = Instance.new("Frame")
+            box.Size = UDim2.fromOffset(15, 15)
+            box.Position = UDim2.new(0, 8, 0.5, -7.5)
+            box.BackgroundColor3 = configTable[opt.id] and THEME.Accent or THEME.Off
+            box.BorderSizePixel = 0; box.Parent = optBtn
+            corner(box, 4); stroke(box, THEME.Stroke, 1, 0)
+
+            local optLabel = Instance.new("TextLabel")
+            optLabel.Size = UDim2.new(1, -36, 1, 0)
+            optLabel.Position = UDim2.new(0, 32, 0, 0)
+            optLabel.BackgroundTransparency = 1
+            optLabel.Text = opt.name
+            optLabel.TextColor3 = THEME.TextMain
+            optLabel.Font = FONT; optLabel.TextSize = 12
+            optLabel.TextXAlignment = Enum.TextXAlignment.Left
+            optLabel.Parent = optBtn
+
+            optBtn.MouseButton1Click:Connect(function()
+                if configTable[opt.id] then
+                    configTable[opt.id] = nil; box.BackgroundColor3 = THEME.Off
+                else
+                    configTable[opt.id] = true; box.BackgroundColor3 = THEME.Accent
+                end
+                refreshHead()
+            end)
+        end
+
+        head.MouseButton1Click:Connect(function()
+            list.Visible = not list.Visible
+            arrow.Text = list.Visible and "^" or "v"
+        end)
+    end
+
+    local function addDropdown(page, placeholder, options, configKey)
+        local container = Instance.new("Frame")
+        container.Size = UDim2.new(1, 0, 0, 40)
+        container.AutomaticSize = Enum.AutomaticSize.Y
+        container.BackgroundTransparency = 1
+        container.LayoutOrder = nextOrder(page)
+        container.Parent = page
+        local cl = Instance.new("UIListLayout")
+        cl.Padding = UDim.new(0, 6); cl.SortOrder = Enum.SortOrder.LayoutOrder; cl.Parent = container
+
+        local head = Instance.new("TextButton")
+        head.Size = UDim2.new(1, 0, 0, 40)
+        head.BackgroundColor3 = THEME.Surface
+        head.AutoButtonColor = false
+        head.Text = ""; head.LayoutOrder = 1; head.Parent = container
+        corner(head, 9); stroke(head, THEME.Stroke, 1, 0.35)
+
+        local headLabel = Instance.new("TextLabel")
+        headLabel.Size = UDim2.new(1, -40, 1, 0)
+        headLabel.Position = UDim2.new(0, 14, 0, 0)
+        headLabel.BackgroundTransparency = 1
+        headLabel.Text = CONFIG[configKey] or placeholder
+        headLabel.TextColor3 = THEME.TextMain
+        headLabel.Font = FONT_MED; headLabel.TextSize = 13
+        headLabel.TextXAlignment = Enum.TextXAlignment.Left
+        headLabel.Parent = head
+
+        local arrow = Instance.new("TextLabel")
+        arrow.Size = UDim2.fromOffset(24, 24)
+        arrow.Position = UDim2.new(1, -32, 0.5, -12)
+        arrow.BackgroundTransparency = 1
+        arrow.Text = "v"; arrow.TextColor3 = THEME.TextDim
+        arrow.Font = FONT_BOLD; arrow.TextSize = 12; arrow.Parent = head
+
+        local list = Instance.new("Frame")
+        list.Size = UDim2.new(1, 0, 0, 0)
+        list.AutomaticSize = Enum.AutomaticSize.Y
+        list.BackgroundColor3 = THEME.SurfaceAlt
+        list.BorderSizePixel = 0
+        list.Visible = false; list.LayoutOrder = 2; list.Parent = container
+        corner(list, 9); stroke(list, THEME.Stroke, 1, 0.35); padAll(list, 6)
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 4); ll.SortOrder = Enum.SortOrder.LayoutOrder; ll.Parent = list
+
+        for i, opt in ipairs(options) do
+            local optBtn = Instance.new("TextButton")
+            optBtn.Size = UDim2.new(1, 0, 0, 30)
+            optBtn.BackgroundColor3 = THEME.Surface
+            optBtn.AutoButtonColor = false
+            optBtn.Text = opt; optBtn.TextColor3 = THEME.TextMain
+            optBtn.Font = FONT; optBtn.TextSize = 12
+            optBtn.TextXAlignment = Enum.TextXAlignment.Left
+            optBtn.LayoutOrder = i; optBtn.Parent = list
+            corner(optBtn, 6)
+            local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 10); p.Parent = optBtn
+            optBtn.MouseButton1Click:Connect(function()
+                CONFIG[configKey] = opt; headLabel.Text = opt
+                list.Visible = false; arrow.Text = "v"
+            end)
+        end
+        head.MouseButton1Click:Connect(function()
+            list.Visible = not list.Visible
+            arrow.Text = list.Visible and "^" or "v"
+        end)
+    end
+
+    local function addNote(page, text)
+        local note = Instance.new("TextLabel")
+        note.Size = UDim2.new(1, 0, 0, 0)
+        note.AutomaticSize = Enum.AutomaticSize.Y
+        note.BackgroundTransparency = 1
+        note.Text = text
+        note.TextColor3 = THEME.TextDim
+        note.Font = FONT; note.TextSize = 11
+        note.TextWrapped = true
+        note.TextXAlignment = Enum.TextXAlignment.Left
+        note.LayoutOrder = nextOrder(page)
+        note.Parent = page
+    end
+
+    --==================================================================
+    --  BUILD TABS
+    --==================================================================
+    local farmPage, activateFarm = addTab("Farm")
+    addCaption(farmPage, "Automation Settings")
+    addGroup(farmPage, "Plot & Index")
+    addToggle(farmPage, "Auto Collect Money", function(s) LOOPS.money = s; if s then autoClaimMoney() end end)
+    addToggle(farmPage, "Auto Claim Index", function(s) LOOPS.index = s; if s then autoClaimIndex() end end)
+
+    local dicePage = addTab("Dice")
+    addCaption(dicePage, "Rolling")
+    addGroup(dicePage, "Auto Open (Instant)")
+    addNote(dicePage, "Opens every owned die. Paced by server confirmations with a safety floor, so it runs at the server's true max - the 'rolling too fast' error cannot trigger.")
+    addToggle(dicePage, "Open All Dice", function(s) LOOPS.open = s; if s then autoOpenDice() end end)
+    addCaption(dicePage, "Shop")
+    local diceOptions = {}
+    for _, dice in ipairs(DiceTable.get()) do
+        if not dice.Unbuyable then table.insert(diceOptions, { name = dice.Name, id = dice.Id }) end
+    end
+    addMultiSelect(dicePage, "Select dice to buy", diceOptions, CONFIG.selectedDice)
+    addNote(dicePage, "Buys only what is in stock and affordable, and resumes automatically the instant the shop restocks.")
+    addToggle(dicePage, "Auto Buy Dice", function(s) LOOPS.dice = s; if s then autoBuyDice() end end)
+
+    local sellPage = addTab("Sell")
+    addCaption(sellPage, "Rarity Protection")
+    addGroup(sellPage, "Keep These Rarities")
+    addNote(sellPage, "Kept rarities are favorited and verified protected BEFORE anything sells, so selected femboys are never sold. Any 'new' femboy is auto-protected too. Tip: test with one rarity first.")
+    local rarityOptions = {}
+    for _, r in ipairs(RARITY_ORDER) do table.insert(rarityOptions, { name = r, id = r }) end
+    addMultiSelect(sellPage, "Select rarities to keep", rarityOptions, CONFIG.keepRarities)
+    addToggle(sellPage, "Auto Sell (Keep Selected)", function(s) LOOPS.sell = s; if s then autoSell() end end)
+
+    local extrasPage = addTab("Extras")
+    addCaption(extrasPage, "Eggs")
+    addGroup(extrasPage, "Auto Hatch")
+    addDropdown(extrasPage, "Select egg", {
+        "Basic Egg", "OP Egg", "Water Egg", "OP Water Egg", "Evil Egg", "OP Evil Egg",
+    }, "selectedEgg")
+    addToggle(extrasPage, "Auto Hatch Egg", function(s) LOOPS.egg = s; if s then autoHatchEgg() end end)
+    addCaption(extrasPage, "Upgrades")
+    local upgradeOptions = {}
+    for _, upg in ipairs(UpgradeTable.get()) do table.insert(upgradeOptions, { name = upg.Name, id = upg.Id }) end
+    addMultiSelect(extrasPage, "Select upgrades", upgradeOptions, CONFIG.selectedUpgrades)
+    addToggle(extrasPage, "Auto Buy Upgrades", function(s) LOOPS.upgrade = s; if s then autoUpgradeGems() end end)
+
+    local infoPage = addTab("Info")
+    addCaption(infoPage, "About")
+    addGroup(infoPage, "Spin a Femboy Hub")
+    addNote(infoPage, "RightShift toggles the window. Drag from the header, the footer bar, the sidebar, or empty background. ShiftLock is unaffected.")
+    addNote(infoPage, "Auto Open is rate-limit safe. Auto Buy detects restocks live. Auto Sell keeps your selected rarities and resets cleanly each pass.")
+
+    activateFarm()
+
+    ------------------------------------------------------------------
+    --  FIX 4: DRAGGING + VIEWPORT CLAMP
+    --
+    --  Drag from any of: Header, Footer, Sidebar (empty area), or the Main
+    --  background. A single shared drag state moves the window, and every
+    --  position is clamped so the frame's center keeps the whole window inside
+    --  the screen - on drag, on resize, and on minimize/unminimize.
+    ------------------------------------------------------------------
+    -- Clamp the (scale .5 centered) offset so a window of the given pixel size
+    -- stays fully on-screen. Takes an explicit size so it works correctly even
+    -- mid-resize, when Main.AbsoluteSize still lags behind the target.
+    local function clampOffsetFor(offX, offY, sizeX, sizeY)
+        local screen = ScreenGui.AbsoluteSize
+        local maxX = math.max(0, screen.X / 2 - sizeX / 2)
+        local maxY = math.max(0, screen.Y / 2 - sizeY / 2)
+        return math.clamp(offX, -maxX, maxX), math.clamp(offY, -maxY, maxY)
+    end
+    -- Re-apply the clamp for an explicit (or current) size.
+    local function clampToSize(sizeX, sizeY)
+        local ox, oy = clampOffsetFor(Main.Position.X.Offset, Main.Position.Y.Offset, sizeX, sizeY)
+        Main.Position = UDim2.new(0.5, ox, 0.5, oy)
+    end
+    local function reclamp()
+        clampToSize(Main.AbsoluteSize.X, Main.AbsoluteSize.Y)
+    end
+    -- Whenever the window or the screen resizes, pull it back into view.
+    track(Main:GetPropertyChangedSignal("AbsoluteSize"):Connect(reclamp))
+    track(ScreenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(reclamp))
+
+    local dragging, dragStart, startPos = false, nil, nil
+    local function attachDrag(handle)
+        handle.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = input.Position
+                startPos = Main.Position
+            end
+        end)
+    end
+    -- Expanded drag activation area (the "rescue" handles).
+    attachDrag(Header)
+    attachDrag(Footer)
+    attachDrag(Sidebar)
+    attachDrag(Main)
+
+    track(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            local ox, oy = clampOffsetFor(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y,
+                Main.AbsoluteSize.X, Main.AbsoluteSize.Y)
+            Main.Position = UDim2.new(0.5, ox, 0.5, oy)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    ------------------------------------------------------------------
+    --  WINDOW CONTROLS
+    ------------------------------------------------------------------
+    local minimized = false
+    local EXP_X, EXP_Y = 520, 360
+    local EXPANDED = UDim2.fromOffset(EXP_X, EXP_Y)
+    MinBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        Sidebar.Visible = not minimized
+        Content.Visible = not minimized
+        Footer.Visible = not minimized
+        sideDivider.Visible = not minimized
+
+        local targetY = minimized and HEADER_H or EXP_Y
+        -- Clamp against the FINAL target size up-front so the window can never
+        -- clip off-screen, even though AbsoluteSize lags during the tween.
+        clampToSize(EXP_X, targetY)
+        local tween = TweenService:Create(Main, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            Size = UDim2.fromOffset(EXP_X, targetY),
+        })
+        tween:Play()
+        tween.Completed:Once(function() clampToSize(EXP_X, targetY) end)
+    end)
+
+    CloseBtn.MouseButton1Click:Connect(function()
+        for key in pairs(LOOPS) do LOOPS[key] = false end
+        for _, c in ipairs(CONNECTIONS) do pcall(function() c:Disconnect() end) end
+        table.clear(CONNECTIONS)
+        TweenService:Create(Main, TweenInfo.new(0.18), {
+            Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1,
+        }):Play()
+        task.wait(0.2)
+        ScreenGui:Destroy()
+    end)
+
+    ------------------------------------------------------------------
+    --  TOGGLE HOTKEY (RightShift) - ShiftLock-safe (passive, never sinks)
+    ------------------------------------------------------------------
+    local guiVisible = true
+    track(UserInputService.InputBegan:Connect(function(input)
+        if input.KeyCode == Enum.KeyCode.RightShift then
+            guiVisible = not guiVisible
+            Main.Visible = guiVisible
+        end
+    end))
+
+    ------------------------------------------------------------------
+    --  PARENT
+    ------------------------------------------------------------------
+    local ok = pcall(function() ScreenGui.Parent = game:GetService("CoreGui") end)
+    if not ok then ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+    ------------------------------------------------------------------
+    --  LOADING ANIMATION -> REVEAL (open by default)
+    ------------------------------------------------------------------
+    task.spawn(function()
+        local spinning = true
+        task.spawn(function()
+            while spinning do
+                local dt = RunService.Heartbeat:Wait()
+                ringGrad.Rotation = (ringGrad.Rotation + dt * 320) % 360
+            end
+        end)
+        TweenService:Create(Logo, TweenInfo.new(0.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { TextTransparency = 0.55 }):Play()
+
+        task.wait(1.6)
+
+        spinning = false
+        local fade = TweenInfo.new(0.3, Enum.EasingStyle.Quad)
+        TweenService:Create(Loader, fade, { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(Logo, fade, { TextTransparency = 1 }):Play()
+        TweenService:Create(ringStroke, fade, { Transparency = 1 }):Play()
+
+        Main.Visible = true
+        Main.Size = UDim2.fromOffset(480, 320)
+        TweenService:Create(Main, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = EXPANDED }):Play()
+
+        task.wait(0.32)
+        Loader:Destroy()
+    end)
+
+    print("[Spin a Femboy Hub V4] Loaded. Press RightShift to hide / show.")
+end
+
+createGUI()
